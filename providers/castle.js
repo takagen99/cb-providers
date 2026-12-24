@@ -500,24 +500,28 @@ function findCastleMovieId(securityKey, tmdbInfo) {
     if (rows.length === 0) {
       throw new Error("No search results found");
     }
+    // Only a title that matches: Castle's search returns loosely related titles, and its first result can be a
+    // different film or show altogether
+    const norm = (t) => (t || "").toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const searchTitle = norm(tmdbInfo.title);
+    let fallback = null;
     for (const item of rows) {
-      const itemTitle = (item.title || item.name || "").toLowerCase();
-      const searchTitle = tmdbInfo.title.toLowerCase();
-      if (itemTitle.includes(searchTitle) || searchTitle.includes(itemTitle)) {
-        const movieId2 = item.id || item.redirectId || item.redirectIdStr;
-        if (movieId2) {
-          console.log(`[Castle] Found match: ${item.title || item.name} (id: ${movieId2})`);
-          return movieId2.toString();
-        }
+      const itemTitle = norm(item.title || item.name);
+      const movieId2 = item.id || item.redirectId || item.redirectIdStr;
+      if (!itemTitle || !movieId2) continue;
+      if (itemTitle === searchTitle) {
+        console.log(`[Castle] Found match: ${item.title || item.name} (id: ${movieId2})`);
+        return movieId2.toString();
       }
+      // "Title Season 2", "Title 2025", "Title Hindi": the same title with something added
+      if (!fallback && itemTitle.startsWith(searchTitle + " ")) fallback = item;
     }
-    const firstItem = rows[0];
-    const movieId = firstItem.id || firstItem.redirectId || firstItem.redirectIdStr;
-    if (movieId) {
-      console.log(`[Castle] Using first result: ${firstItem.title || firstItem.name} (id: ${movieId})`);
+    if (fallback) {
+      const movieId = fallback.id || fallback.redirectId || fallback.redirectIdStr;
+      console.log(`[Castle] Using close match: ${fallback.title || fallback.name} (id: ${movieId})`);
       return movieId.toString();
     }
-    throw new Error("Could not extract movie ID from search results");
+    throw new Error(`No Castle title matches "${tmdbInfo.title}"`);
   });
 }
 function getQualityValue(quality) {
