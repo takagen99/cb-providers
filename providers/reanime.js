@@ -234,11 +234,11 @@ function formatCholeCard(opt) {
 }
 var import_cheerio_without_node_native = __toESM(require("cheerio-without-node-native"));
 var REANIME_DOMAINS = [
-  "https://reanime.to",
   "https://reanime.cz",
+  "https://reanime.to",
   "https://reanime.wtf"
 ];
-var REANIME_BASE = "https://reanime.to";
+var REANIME_BASE = "https://reanime.cz";
 var FLIXCLOUD_BASE = "https://flixcloud.cc";
 var TMDB_API_KEY = "1865f43a0549ca50d341dd9ab8b29f49";
 var ANILIST_URL = "https://graphql.anilist.co";
@@ -646,52 +646,93 @@ function extractFlixCloudDownload(embedUrl) {
       const aid = match ? match[1] : null;
       if (!aid)
         return null;
+      const nodeCrypto = require("crypto");
+      const sha256hex = (s) => nodeCrypto.createHash("sha256").update(s).digest("hex");
+      const rt = (b64) => Buffer.from(b64, "base64");
       const dlHeaders = {
         "Accept": "*/*",
         "Referer": `${FLIXCLOUD_BASE}/`,
         "User-Agent": USER_AGENT
       };
-      const res = yield fetch(`${FLIXCLOUD_BASE}/d/${aid}/__data.json`, {
-        headers: dlHeaders
+      const htmlRes = yield fetch(`${FLIXCLOUD_BASE}/e/${aid}?v=2&autoplay=true`, {
+        headers: { "Referer": `${REANIME_BASE}/`, "User-Agent": USER_AGENT }
       });
-      if (!res.ok)
+      if (!htmlRes.ok)
         return null;
-      const dataBody = yield res.text();
-      const fileIdMatch = dataBody.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      const tokenMatch = dataBody.match(/eyJ[\w-]+\.[\w-]+\.[\w-]+/);
-      const baseMatch = dataBody.match(/https:\/\/[a-z0-9-]+\.flixcloud\.cc/i);
-      const resolutionMatch = dataBody.match(/(\d{3,4}p)/);
-      const sizeMatch = dataBody.match(/"(\d+(?:\.\d+)?\s*[KMG]B)"/i);
-      const fileId = fileIdMatch ? fileIdMatch[0] : null;
-      const token = tokenMatch ? tokenMatch[0] : null;
-      const base = baseMatch ? baseMatch[0] : FLIXCLOUD_BASE;
-      const resolution = resolutionMatch ? resolutionMatch[1] : null;
-      const size = sizeMatch ? sizeMatch[1] : "Unknown";
-      if (!fileId || !token)
+      const html = yield htmlRes.text();
+      const ssrMatch = html.match(/\{type:"data",data:(\{)/);
+      if (!ssrMatch)
         return null;
-      let ready = false;
-      try {
-        const progRes = yield fetch(`${base}/download/${fileId}/progress?token=${token}`, {
-          headers: dlHeaders
-        });
-        if (progRes.ok) {
-          const text = yield progRes.text();
-          if (text.includes('"status":"ready"') || text.includes('"ready"')) {
-            ready = true;
-          }
+      let depth = 0;
+      const start = html.indexOf("{", ssrMatch.index + ssrMatch[0].length - 1);
+      let ssrStr = "";
+      for (let i = start; i < html.length; i++) {
+        if (html[i] === "{") depth++;
+        else if (html[i] === "}" && --depth === 0) {
+          ssrStr = html.slice(start, i + 1);
+          break;
         }
-      } catch (_) {
       }
-      if (!ready)
+      if (!ssrStr)
         return null;
-      const fileUrl = `${base}/download/${fileId}?token=${token}`;
+      const data = new Function("return (" + ssrStr + ")")();
+      const seed = data && data.obfuscation_seed;
+      if (!seed)
+        return null;
+      let e = seed;
+      for (let i = 0; i < 3; i++) e = sha256hex(e + i);
+      let l = e;
+      for (let i = 0; i < 3; i++) l = sha256hex(l + i);
+      const keyField = "kf_" + e.substring(8, 16);
+      const ivField = "ivf_" + e.substring(16, 24);
+      const containerName = "cd_" + e.substring(24, 32);
+      const arrayName = "ad_" + e.substring(32, 40);
+      const objectName = "od_" + e.substring(40, 48);
+      const tokenField = e.substring(48, 64) + "_" + e.substring(56, 64);
+      const keyFrag2Field = l.substring(0, 16) + "_" + l.substring(16, 24);
+      const obj = data.obfuscated_crypto_data[containerName][arrayName][0][objectName];
+      const frag1 = rt(obj[keyField]);
+      const iv = rt(obj[ivField]);
+      const kf2 = rt(data[keyFrag2Field]);
+      const token = data[tokenField];
+      if (!token)
+        return null;
+      const tokRes = yield fetch(`${FLIXCLOUD_BASE}/api/m3u8/${token}`, { headers: dlHeaders });
+      if (!tokRes.ok)
+        return null;
+      const tokData = yield tokRes.json();
+      const vidKey = sha256hex(token + "vid").substring(0, 10);
+      const keyKey = sha256hex(token + "key").substring(0, 10);
+      const v_bytes = rt(tokData[vidKey]);
+      const T_bytes = rt(tokData[keyKey]);
+      if (!v_bytes.length || !T_bytes.length)
+        return null;
+      const { instance } = yield WebAssembly.instantiate(rt(data.w_payload));
+      const { _s, _r, memory } = instance.exports;
+      const h = new Uint8Array(memory.buffer);
+      const len = frag1.length;
+      const y = 1000, v = 1000 + len, T = 1000 + 2 * len, out = 1000 + 3 * len;
+      h.set(frag1, y);
+      h.set(kf2, v);
+      h.set(T_bytes, T);
+      _s(parseInt(seed.substring(0, 8), 16));
+      _r(y, v, T, out, len);
+      const wasmOut = Buffer.from(h.subarray(out, out + len));
+      const pbk = nodeCrypto.pbkdf2Sync(wasmOut, seed, 1000, 32, "sha256");
+      const r = Buffer.from(pbk);
+      for (let i = 0; i < 32; i++) r[i] ^= seed.charCodeAt(i % seed.length);
+      const aesKey = nodeCrypto.createHash("sha256").update(r).digest();
+      const decipher = nodeCrypto.createDecipheriv("aes-256-cbc", aesKey, iv);
+      const url = Buffer.concat([decipher.update(v_bytes), decipher.final()]).toString("utf8").trim();
+      if (!url.startsWith("http"))
+        return null;
       return {
-        url: fileUrl,
-        quality: resolution || "1080p",
-        size,
-        type: "mkv",
+        url,
+        quality: "1080p",
+        size: "Adaptive HLS",
+        type: "m3u8",
         headers: dlHeaders,
-        ready
+        ready: true
       };
     } catch (_) {
       return null;
